@@ -14,11 +14,81 @@ internal static class OptimizationRegressionTests
     internal static async Task Run()
     {
         RuleCachePreservesIsolationAndEdits();
+        YearDetectionUsesStandaloneTokens();
+        StrictLanguageDetectionIgnoresTitleAliases();
         JobMonitorsAreScopedToBackendReleaseAndSection();
         await MetadataIsSharedWithoutSharingSiteDecisions();
         await MetadataPreservesFallbackAndCacheDurations();
         await LookupFallbackNotesMatchDecisions();
         await ExistingDatabaseGetsDuplicateIndex();
+    }
+
+    private static void YearDetectionUsesStandaloneTokens()
+    {
+        var cases = new Dictionary<string, string>
+        {
+            ["Big_G-Startin_All_Over-(ESA22053)-WEB-1995-BB"] = "1995",
+            ["Big_G-Startin_All_Over_(Remixed)-(ESA22084)-WEB-2007-BB"] = "2007"
+        };
+        var config = JObject.Parse(@"{'sections':[{'irc_name':'MP3','rules':['[year] < 2025 DROP'],'tags':[]}]} ");
+
+        foreach (var (release, expectedYear) in cases)
+        {
+            var attributes = RaceHelper.BuildRuleInput(release);
+            Check(attributes.TryGetValue("year", out var year) && year == expectedYear,
+                $"Year detection should return {expectedYear}, not a year embedded in a catalog ID, for '{release}'.");
+
+            var engine = new RulesEngine();
+            engine.LoadRulesForIrcSection(config, "MP3", "MP3");
+            Check(engine.Evaluate(attributes, "MP3") == "DROP",
+                $"The [year] < 2025 rule should drop '{release}' using year {expectedYear}.");
+        }
+
+        var catalogOnly = RaceHelper.ParseReleaseName("Big_G-Startin_All_Over-(ESA22084)-WEB-BB");
+        Check(!catalogOnly.ContainsKey("year"), "A four-digit substring inside a catalog ID is not a release year.");
+    }
+
+    private static void StrictLanguageDetectionIgnoresTitleAliases()
+    {
+        var previous = Environment.CurrentDirectory;
+        var directory = Path.Combine(Path.GetTempPath(), "RaceTrade-strict-language-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            Environment.CurrentDirectory = directory;
+            ReleaseClassifier.Save(new ReleaseClassifierConfig
+            {
+                StrictLanguageDetection = true,
+                LanguageMappings = new()
+                {
+                    new() { Code = "ES", Aliases = new() { "SPANISH" } },
+                    new() { Code = "TR", Aliases = new() { "TURKiSH" } }
+                },
+                Rules = new()
+                {
+                    new() { FromSection = "GENERAL", Match = "[language] exists", SetSection = "LANG-{lang}" }
+                }
+            });
+
+            const string titleAlias = "Amanda.And.Alans.Spanish.Christmas.Special.2026.1080p.HDTV.H264-FTP";
+            var titleAttributes = RaceHelper.BuildRuleInput(titleAlias);
+            Check(!titleAttributes.ContainsKey("language") && !titleAttributes.ContainsKey("lang"),
+                "Strict mode must not re-add a language alias found in the pre-year title through the legacy parser.");
+            Check(ReleaseClassifier.Classify(titleAlias, "GENERAL", SectionDetectionModes.ClassifierOnly).FinalSection == "GENERAL",
+                "A title word before the year must not route to a language-specific classifier section.");
+
+            const string taggedLanguage = "The.Valet.2022.TURKiSH.DV.HDR.2160p.WEB.H265-byteFactory";
+            var languageAttributes = RaceHelper.BuildRuleInput(taggedLanguage);
+            Check(languageAttributes.TryGetValue("lang", out var code) && code == "TR",
+                "Strict mode must still detect a configured language alias after the year.");
+            Check(ReleaseClassifier.Classify(taggedLanguage, "GENERAL", SectionDetectionModes.ClassifierOnly).FinalSection == "LANG-TR",
+                "A language tag after the year must continue to classify into its mapped language section.");
+        }
+        finally
+        {
+            Environment.CurrentDirectory = previous;
+            Directory.Delete(directory, true);
+        }
     }
 
     private static void JobMonitorsAreScopedToBackendReleaseAndSection()

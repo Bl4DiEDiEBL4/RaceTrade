@@ -1211,29 +1211,26 @@ public class IRCClient
             }
 
             string releaseName = releaseMatch.Groups[1].Value.Trim();
+            // A release name never contains a path separator. When a site bot announces
+            // a subdir (a Sample dir, or a release uploaded inside another release's dir)
+            // the regex captures "Release/Sub", and racing that made the backend create
+            // the new dir INSIDE the existing release on every target.
+            if (releaseName.Length == 0 || releaseName.IndexOfAny(new[] { '/', '\\' }) >= 0)
+            {
+                LogManager.LogIRC(IRCEventType.Announce,
+                    $"Ignored '{releaseName}': announce points into a subdir, not a release",
+                    channelName,
+                    siteName);
+                return;
+            }
+
             string section = sectionMatch?.Success == true ? sectionMatch.Groups[1].Value.Trim() : "GENERAL";
 
-            // If PRE line, trim with PRE prefix/suffix
-            if (isPreLine)
-            {
-                var prePrefix = siteConfig.SiteSettings.PreSectionPrefix ?? string.Empty;
-                var preSuffix = siteConfig.SiteSettings.PreSectionSuffix ?? string.Empty;
-
-                if (!string.IsNullOrEmpty(prePrefix) && section.StartsWith(prePrefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    section = section.Substring(prePrefix.Length);
-                }
-
-                if (!string.IsNullOrEmpty(preSuffix) && section.EndsWith(preSuffix, StringComparison.OrdinalIgnoreCase))
-                {
-                    section = section.Substring(0, section.Length - preSuffix.Length);
-                }
-
-                if (EngineSettings.DebugEnabled)
-                {
-                    AppendOutput($"[DEBUG] PRE line → normalized section: {section}", Color.Cyan);
-                }
-            }
+            // Normalize NEW as well as PRE before classification and the enabled-
+            // section check; doing this only in FilterAllowedSites is too late.
+            section = RaceHelper.NormalizeAnnouncedSection(section,
+                isPreLine ? siteConfig.SiteSettings.PreSectionPrefix ?? siteConfig.SiteSettings.SectionPrefix : siteConfig.SiteSettings.SectionPrefix,
+                isPreLine ? siteConfig.SiteSettings.PreSectionSuffix ?? siteConfig.SiteSettings.SectionSuffix : siteConfig.SiteSettings.SectionSuffix);
 
             var classification = ReleaseClassifier.Classify(releaseName, section, siteConfig.SiteSettings.SectionDetectionMode);
             if (!string.Equals(classification.FinalSection, section, StringComparison.OrdinalIgnoreCase))
@@ -1374,7 +1371,8 @@ public class IRCClient
                 mapSectionPrefix,
                 mapSectionSuffix,
                 siteName,
-                isGlobalPreBotMode ? section : null);
+                isGlobalPreBotMode ? section : null,
+                sourceIrcSection: section);
 
             switch (filterResult.Status)
             {

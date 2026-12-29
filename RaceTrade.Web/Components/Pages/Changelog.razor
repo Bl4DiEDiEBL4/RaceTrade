@@ -10,7 +10,7 @@
     <section class="doc-hero">
         <div>
             <span class="doc-kicker">Current branch</span>
-            <h2>v2.1.8</h2>
+            <h2>v2.1.9</h2>
             <p>
                 This page tracks user-facing RaceTrade changes for the new web build.
             </p>
@@ -19,6 +19,18 @@
 
     <section class="timeline">
         <article class="timeline-item current">
+            <div class="timeline-version">v2.1.9</div>
+            <div class="timeline-date">December 2026</div>
+            <ul>
+                <li>Fixed section selection and Affil-only checks so global Test Release and live races use each target site's own IRC section and FXP mapping. Missing or non-matching mappings are rejected.</li>
+                <li>Added directed FXP transfers for sites with different backend sections on the same server, with per-transfer status monitoring.</li>
+                <li>Improved Test Release diagnostics with the selected IRC/FXP sections, evaluated rule counts and decision details. Wildcard tests no longer borrow an arbitrary site's classifier settings.</li>
+                <li>Fixed year detection inside catalog IDs and strict language detection re-reading title words such as Spanish as language tags.</li>
+                <li>Ignored IRC announces that capture a release subdirectory, preventing nested release folders from being raced.</li>
+                <li>Preserved cached Site Rules when changing a site's FXP backend and fixed refreshes being saved under the previous backend key.</li>
+            </ul>
+        </article>
+        <article class="timeline-item">
             <div class="timeline-version">v2.1.8</div>
             <div class="timeline-date">November 2026</div>
             <ul>

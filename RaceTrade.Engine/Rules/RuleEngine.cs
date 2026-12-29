@@ -14,6 +14,14 @@ public class RulesEngine
     public List<Rule> _sectionRules;
     public Dictionary<string, List<Rule>> _tagRules;
 
+    /// <summary>Section rules loaded for the current IRC section (for diagnostics).</summary>
+    public int SectionRuleCount => _sectionRules?.Count ?? 0;
+
+    /// <summary>Mapping rules that apply to the given FXP backend section (for diagnostics).</summary>
+    public int MappingRuleCount(string fxpBackendSection) =>
+        !string.IsNullOrEmpty(fxpBackendSection) && _tagRules != null &&
+        _tagRules.TryGetValue(fxpBackendSection, out var rules) ? rules.Count : 0;
+
     // Constants for rule actions
     private const string ACTION_ALLOW = "ALLOW";
     private const string ACTION_DROP = "DROP";
@@ -137,7 +145,13 @@ public class RulesEngine
 
                 if (parsedTagRules.Any())
                 {
-                    _tagRules[mappedSection] = parsedTagRules;
+                    // Merge, never overwrite: two mappings in one section can point to
+                    // the same FXP backend section, and assigning here silently threw
+                    // away the first mapping's rules.
+                    if (_tagRules.TryGetValue(mappedSection, out var existingTagRules))
+                        existingTagRules.AddRange(parsedTagRules);
+                    else
+                        _tagRules[mappedSection] = parsedTagRules;
 
                     if (EngineSettings.DebugEnabled)
                     {
@@ -202,7 +216,13 @@ public class RulesEngine
 
                 if (parsedTagRules.Any())
                 {
-                    _tagRules[mappedSection] = parsedTagRules;
+                    // Merge, never overwrite: two mappings in one section can point to
+                    // the same FXP backend section, and assigning here silently threw
+                    // away the first mapping's rules.
+                    if (_tagRules.TryGetValue(mappedSection, out var existingTagRules))
+                        existingTagRules.AddRange(parsedTagRules);
+                    else
+                        _tagRules[mappedSection] = parsedTagRules;
                 }
             }
         }

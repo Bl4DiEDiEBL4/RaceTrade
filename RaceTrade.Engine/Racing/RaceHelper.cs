@@ -17,7 +17,7 @@ public static class RaceHelper
 {
     // Thread-safe caches
     private static readonly ConcurrentDictionary<string, Dictionary<string, (List<string> GeneralRules, List<MappedTag> MappedTags)>> SiteBasedCache = new();
-    private static readonly ConcurrentDictionary<string, Dictionary<string, string>> FxpBackendToIrcSectionCache = new();
+    private static readonly ConcurrentDictionary<string, Dictionary<string, List<string>>> FxpBackendToIrcSectionCache = new();
     private static readonly ConcurrentDictionary<string, bool> InProgressReleases = new();
     private static readonly List<JObject> allSiteConfigs = new List<JObject>();
     private static readonly object configLock = new();
@@ -43,7 +43,9 @@ public static class RaceHelper
     {
         private const RegexOptions CI = RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant;
 
-        public static readonly Regex Year = new(@"(19\d{2}|20\d{2})", RegexOptions.Compiled);
+        // A year must be a standalone release-name token. Without these guards,
+        // catalog IDs such as ESA22084 were misread as the embedded year 2084.
+        public static readonly Regex Year = new(@"(?<![A-Z0-9])(19\d{2}|20\d{2})(?![A-Z0-9])", CI);
         // Every video height seen on predb, progressive or interlaced: SD (240-576),
         // HD (720/1080), QHD (1440), UHD (2160) and the VR heights (1600 up to 8192,
         // e.g. 3840p/4096p for VR180). The old list stopped at 2880P, so a 4096p VR
@@ -518,12 +520,12 @@ public static class RaceHelper
     }
 
     /// <summary>
-    /// Builds a fast O(1) lookup cache for FXP backend -> IRC section mappings.
+    /// Builds a fast lookup of every IRC section mapped to each FXP backend section.
     /// PERFORMANCE FIX: Eliminates O(n²) lookups.
     /// </summary>
     private static void BuildSectionCache(JObject siteConfig, string siteName)
     {
-        var cache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var cache = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
         var sections = siteConfig["sections"] as JArray;
         if (sections != null)
@@ -541,8 +543,10 @@ public static class RaceHelper
                         var fxpBackendSection = ReadMappedFxpBackendSection(tag);
                         if (!string.IsNullOrEmpty(fxpBackendSection))
                         {
-                            // Map FXP backend section -> IRC section
-                            cache[fxpBackendSection] = ircName;
+                            if (!cache.TryGetValue(fxpBackendSection, out var candidates))
+                                cache[fxpBackendSection] = candidates = new List<string>();
+                            if (!candidates.Contains(ircName, StringComparer.OrdinalIgnoreCase))
+                                candidates.Add(ircName);
                         }
                     }
                 }
@@ -592,7 +596,8 @@ public static class RaceHelper
         string sectionPrefix,
         string sectionSuffix,
         string currentSiteName,
-        string originalIrcSection = null)
+        string originalIrcSection = null,
+        string sourceIrcSection = null)
     {
         // Declared before the early returns so those results carry their reason too —
         // otherwise Test Release showed a bare status for a globally blacklisted release.
@@ -661,6 +666,7 @@ public static class RaceHelper
             // Sites whose own mapping routes this release to a different FXP backend
             // section than the announce-side one (see FilterResult.SiteSections).
             var siteSections = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var siteNotes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var releaseGroup = ExtractGroupFromRelease(releaseName);
 
             // Pretime is a property of the release, not of the site: query once and
@@ -677,6 +683,10 @@ public static class RaceHelper
             // the section. Built once here (see BuildRuleInput) so the Test release
             // tools evaluate against exactly the same attributes the racer does.
             var baseInput = BuildRuleInput(releaseName);
+
+            // The announced IRC section, cleaned of the announcing site's prefix/suffix,
+            // so it can be matched against each target site's own section names.
+            var normalizedSourceSection = NormalizeAnnouncedSection(sourceIrcSection, sectionPrefix, sectionSuffix);
 
             foreach (var siteConfig in siteConfigsSnapshot)
             {
@@ -723,23 +733,27 @@ public static class RaceHelper
                     if (!string.IsNullOrEmpty(originalIrcSection))
                     {
                         // Global PreBot mode: check if site has the ORIGINAL IRC section enabled
-                        ircSectionToCheck = originalIrcSection;
+                        ircSectionToCheck = NormalizeAnnouncedSection(originalIrcSection, sectionPrefix, sectionSuffix);
                         LogManager.LogFxpBackend(FxpBackendEventType.Info, $"[{LogColors.Magenta(siteName)}]: Global PreBot mode - checking original IRC section [{LogColors.Green(ircSectionToCheck)}] for release: [{LogColors.Orange(releaseName)}]");
                     }
                     else
                     {
-                        // Regular SiteBot mode: use cached reverse mapping
-                        if (FxpBackendToIrcSectionCache.TryGetValue(siteName, out var siteCache) &&
-                            siteCache.TryGetValue(fxpBackendSection, out string mappedIrcSection))
+                        // A backend section may have multiple IRC aliases. Preserve
+                        // the announce/test section instead of inheriting another alias's filters.
+                        if (TryResolveIrcSection(siteConfig, siteName, fxpBackendSection, releaseName,
+                            normalizedSourceSection, out var mappedIrcSection, out var mappingReason))
                         {
                             ircSectionToCheck = mappedIrcSection;
-                            LogManager.LogFxpBackend(FxpBackendEventType.Info, $"[{LogColors.Magenta(siteName)}]: SiteBot mode - FXP backend [{LogColors.Green(fxpBackendSection)}] maps to IRC [{LogColors.Green(ircSectionToCheck)}] for release: [{LogColors.Orange(releaseName)}]");
+                            LogManager.LogFxpBackend(FxpBackendEventType.Info,
+                                string.Equals(ircSectionToCheck, normalizedSourceSection, StringComparison.OrdinalIgnoreCase)
+                                    ? $"[{LogColors.Magenta(siteName)}]: using this site's IRC section [{LogColors.Green(ircSectionToCheck)}] for release: [{LogColors.Orange(releaseName)}]"
+                                    : $"[{LogColors.Magenta(siteName)}]: no IRC section [{normalizedSourceSection}] here; FXP backend [{LogColors.Green(fxpBackendSection)}] maps to IRC [{LogColors.Green(ircSectionToCheck)}] for release: [{LogColors.Orange(releaseName)}]");
                         }
                         else
                         {
-                            LogManager.Debug($"[{siteName}]: No IRC section mapping found for FXP backend [{fxpBackendSection}], skipping");
+                            LogManager.Debug($"[{siteName}]: {mappingReason}");
                             Skip(siteName, SkipReason.NoFxpBackendMapping,
-                                $"no IRC section on this site maps to FXP backend section '{fxpBackendSection}'", fxpBackendSection);
+                                mappingReason, fxpBackendSection);
                             continue;
                         }
                     }
@@ -779,7 +793,17 @@ public static class RaceHelper
                     // the source through them dropped it from the job, and a spreadjob
                     // with no site that has the release races nowhere. Goes in as DL-only.
                     var siteAffils = siteConfig["affils"]?.ToObject<List<string>>() ?? new List<string>();
-                    if (!string.IsNullOrEmpty(releaseGroup) && GroupIsAffil(releaseGroup, siteAffils))
+                    var isAffilSource = !string.IsNullOrEmpty(releaseGroup) && GroupIsAffil(releaseGroup, siteAffils);
+                    var ownBackendSection = GetMappedFxpBackendSection(ircSectionToCheck, releaseName, siteConfig, "", "",
+                        ignoreRules: isAffilSource);
+                    if (string.IsNullOrWhiteSpace(ownBackendSection) || ownBackendSection.StartsWith("[ERROR]", StringComparison.Ordinal))
+                    {
+                        Skip(siteName, SkipReason.NoFxpBackendMapping,
+                            $"section '{ircSectionToCheck}' has no FXP backend mapping for this release", ircSectionToCheck);
+                        continue;
+                    }
+
+                    if (isAffilSource)
                     {
                         LogManager.LogFxpBackend(
                             FxpBackendEventType.Info,
@@ -792,19 +816,8 @@ public static class RaceHelper
 
                         // cb reads the release FROM this site, so its own section mapping
                         // matters just as much as for a target (see SiteSections).
-                        try
-                        {
-                            var sourceSection = GetMappedFxpBackendSection(ircSectionToCheck, releaseName, siteConfig, "", "");
-                            if (!string.IsNullOrWhiteSpace(sourceSection) &&
-                                !string.Equals(sourceSection, fxpBackendSection, StringComparison.OrdinalIgnoreCase))
-                            {
-                                siteSections[siteName] = sourceSection;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            LogManager.Debug($"[{siteName}]: could not resolve own FXP backend section for affil source: {ex.Message}");
-                        }
+                        if (!string.Equals(ownBackendSection, fxpBackendSection, StringComparison.OrdinalIgnoreCase))
+                            siteSections[siteName] = ownBackendSection;
                         continue;
                     }
 
@@ -906,6 +919,8 @@ public static class RaceHelper
 
 
                     // Check IMDB/TVMaze for THIS site
+                    var imdbNotes = new List<string>();
+                    var tvmazeNotes = new List<string>();
                     if (configSection != null)
                     {
                         // IMDB Check
@@ -914,7 +929,6 @@ public static class RaceHelper
                         {
                             LogManager.LogFxpBackend(FxpBackendEventType.Info, $"[{LogColors.Magenta(siteName)}] [IMDB] Checking filters");
 
-                            var imdbNotes = new List<string>();
                             var imdbBlock = await ValidateIMDB(releaseName, imdb, siteName, metadata, imdbNotes);
                             if (imdbBlock != null)
                             {
@@ -935,7 +949,6 @@ public static class RaceHelper
                         {
                             LogManager.LogFxpBackend(FxpBackendEventType.Info, $"[{LogColors.Magenta(siteName)}] [TVMaze] Checking filters");
 
-                            var tvmazeNotes = new List<string>();
                             var tvmazeBlock = await ValidateTVMaze(releaseName, tvmaze, siteName, metadata, tvmazeNotes);
                             if (tvmazeBlock != null)
                             {
@@ -952,7 +965,7 @@ public static class RaceHelper
                     }
 
                     // load rules for THIS site using the FXP backend section
-                    rulesEngine.LoadRulesForIrcSection(siteConfig, ircSectionToCheck, fxpBackendSection);
+                    rulesEngine.LoadRulesForIrcSection(siteConfig, ircSectionToCheck, ownBackendSection);
 
                     // Metadata was parsed once before the loop; only the section
                     // differs per site.
@@ -961,7 +974,8 @@ public static class RaceHelper
                         ["section"] = ircSectionToCheck
                     };
 
-                    var evaluationResult = rulesEngine.Evaluate(input, fxpBackendSection);
+                    var evaluation = rulesEngine.EvaluateDetailed(input, ownBackendSection);
+                    var evaluationResult = evaluation.Decision;
 
                     LogManager.LogFxpBackend(FxpBackendEventType.Info, $"[{LogColors.Magenta(siteName)}] Rule evaluation: [{LogColors.Yellow(evaluationResult)}] for release: [{LogColors.Orange(releaseName)}]");
 
@@ -969,9 +983,23 @@ public static class RaceHelper
                     {
                         LogManager.Warning($"[{siteName}] dropped by rules.");
                         Skip(siteName, SkipReason.Rules,
-                            $"rule engine returned DROP ({DescribeInput(input)})", ircSectionToCheck);
+                            $"{evaluation.DecidingRuleText ?? "rule engine returned DROP"} ({DescribeInput(input)})", ircSectionToCheck);
                         continue;
                     }
+
+                    // Shown on the Test release RACE row: which IRC section and rules were
+                    // actually checked on this site and what they saw. Without it a release
+                    // that "passed rules" on a site whose section has a DROP rule was
+                    // impossible to explain.
+                    var ruleNote = $"IRC section '{ircSectionToCheck}' -> FXP '{ownBackendSection}'. " +
+                                   $"Rules checked: {rulesEngine.SectionRuleCount} section, {rulesEngine.MappingRuleCount(ownBackendSection)} mapping. " +
+                                   (evaluation.DecidingRule != null
+                                       ? $"Allowed by {evaluation.DecidingRuleText}. "
+                                       : $"{evaluation.Reason}. ") +
+                                   $"Saw: {DescribeInput(input)}";
+                    if (imdbNotes.Count > 0 || tvmazeNotes.Count > 0)
+                        ruleNote += " | " + string.Join("; ", imdbNotes.Concat(tvmazeNotes));
+                    siteNotes[siteName] = ruleNote;
 
                     // Same wildcard semantics as the global blacklist: * and ? are
                     // wildcards (Regex.Escape alone made them literal, so entries like
@@ -997,28 +1025,14 @@ public static class RaceHelper
 
                     allowedSites.Add(siteName);
 
-                    // Resolve the section THIS site wants, from its own tags and trigger
-                    // regexes (exactly what the release tester evaluates). The announce
-                    // side only tells us the content; where it lives can differ per site,
-                    // e.g. one site keeps VR in "-XXX-PAYSITE-VR" while the rest use
-                    // "XXX-PAYSITE". The racer sends one spreadjob per distinct section.
-                    try
+                    // Only validated targets reach this point. Never replace a missing
+                    // mapping with the announce's backend section.
+                    if (!string.Equals(ownBackendSection, fxpBackendSection, StringComparison.OrdinalIgnoreCase))
                     {
-                        var ownSection = GetMappedFxpBackendSection(ircSectionToCheck, releaseName, siteConfig, "", "");
-                        if (!string.IsNullOrWhiteSpace(ownSection) &&
-                            !string.Equals(ownSection, fxpBackendSection, StringComparison.OrdinalIgnoreCase))
-                        {
-                            siteSections[siteName] = ownSection;
-                            LogManager.LogFxpBackend(
-                                FxpBackendEventType.Info,
-                                $"[{LogColors.Magenta(siteName)}]: own mapping routes [{LogColors.Orange(releaseName)}] to [{LogColors.Green(ownSection)}] instead of [{LogColors.Green(fxpBackendSection)}]",
-                                releaseName: releaseName,
-                                targetSite: siteName);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        LogManager.Debug($"[{siteName}]: could not resolve own FXP backend section, using '{fxpBackendSection}': {ex.Message}");
+                        siteSections[siteName] = ownBackendSection;
+                        LogManager.LogFxpBackend(FxpBackendEventType.Info,
+                            $"[{LogColors.Magenta(siteName)}]: own mapping routes [{LogColors.Orange(releaseName)}] to [{LogColors.Green(ownBackendSection)}] instead of [{LogColors.Green(fxpBackendSection)}]",
+                            releaseName: releaseName, targetSite: siteName);
                     }
 
                     // Affil = download-only: if the release group is affiliated with
@@ -1075,6 +1089,7 @@ public static class RaceHelper
             // question of what happened to the other four.
             var success = FilterResult.Success(releaseName, fxpBackendSection, allowedSites, dlOnlySites);
             success.SiteSections = siteSections;
+            success.SiteNotes = siteNotes;
             return WithSkips(success);
         }
         catch (Exception ex)
@@ -1091,6 +1106,82 @@ public static class RaceHelper
 
 
     /// <summary>
+    /// The announced IRC section without the announcing site's section prefix/suffix
+    /// (e.g. "-TV-DVDRIP-" -> "TV-DVDRIP"). NEW lines reach FilterAllowedSites with
+    /// prefix/suffix still attached; only PRE lines are trimmed in the IRC client.
+    /// </summary>
+    internal static string NormalizeAnnouncedSection(string section, string prefix, string suffix)
+    {
+        var s = section?.Trim() ?? "";
+        if (!string.IsNullOrEmpty(prefix) && s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            s = s.Substring(prefix.Length);
+        if (!string.IsNullOrEmpty(suffix) && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            s = s.Substring(0, s.Length - suffix.Length);
+        return s.Trim();
+    }
+
+    private static bool TryResolveIrcSection(JObject siteConfig, string siteName, string backendSection,
+        string releaseName, string sourceIrcSection, out string ircSection, out string reason)
+    {
+        ircSection = null;
+        reason = $"no IRC section on this site maps to FXP backend section '{backendSection}'";
+
+        // 1) The target site has an IRC section with the announced name: that is the
+        //    section the user configured for this content on this site, so its own
+        //    settings apply (affil only, allow internal, rules, filters). Used even when
+        //    it maps to a different FXP backend section than the announce did; the
+        //    per-site section resolution further down routes it to its own section.
+        //    This is exactly what the per-site Test release does, so global and per-site
+        //    can no longer disagree. Before, TV-DVDRIP on a site was only considered if
+        //    it mapped to the same backend section, otherwise the reverse lookup fell
+        //    through to an unrelated alias (TV) and applied ITS affil-only.
+        var source = sourceIrcSection?.Trim();
+        if (!string.IsNullOrEmpty(source))
+        {
+            var sameName = (siteConfig["sections"] as JArray)?
+                .Select(s => (string)s["irc_name"])
+                .FirstOrDefault(n => string.Equals(n?.Trim(), source, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrWhiteSpace(sameName))
+            {
+                ircSection = sameName.Trim();
+                return true;
+            }
+        }
+
+        // 2) The site names its sections differently: find the IRC section(s) that map
+        //    to the announce's FXP backend section.
+        if (!FxpBackendToIrcSectionCache.TryGetValue(siteName, out var cache) ||
+            !cache.TryGetValue(backendSection, out var candidates))
+            return false;
+
+        ircSection = candidates.FirstOrDefault(c => string.Equals(c, source, StringComparison.OrdinalIgnoreCase));
+        if (ircSection != null) return true;
+        if (candidates.Count == 1)
+        {
+            ircSection = candidates[0];
+            return true;
+        }
+        ircSection = candidates.FirstOrDefault(c => string.Equals(c, backendSection, StringComparison.OrdinalIgnoreCase));
+        if (ircSection != null) return true;
+
+        var matching = candidates.Where(c => string.Equals(
+            GetMappedFxpBackendSection(c, releaseName, siteConfig, "", ""), backendSection,
+            StringComparison.OrdinalIgnoreCase)).ToList();
+        if (matching.Count == 1)
+        {
+            ircSection = matching[0];
+            return true;
+        }
+
+        // Never pick the last alias or the least restrictive one: that can silently
+        // borrow affil/internal/rule settings from an unrelated section.
+        reason = matching.Count == 0
+            ? $"no IRC section mapping to FXP backend section '{backendSection}' matches this release"
+            : $"ambiguous IRC sections for FXP backend section '{backendSection}': {string.Join(", ", matching)}; use distinct trigger mappings or matching IRC section names";
+        return false;
+    }
+
+    /// <summary>
     /// Maps an IRC section to a FXP backend section based on triggers and rules.
     /// </summary>
     public static string GetMappedFxpBackendSection(
@@ -1098,7 +1189,8 @@ public static class RaceHelper
         string releaseName,
         JObject siteConfig,
         string sectionPrefix,
-        string sectionSuffix)
+        string sectionSuffix,
+        bool ignoreRules = false)
     {
         try
         {
@@ -1291,7 +1383,7 @@ public static class RaceHelper
                 }
 
                 // Strict match check
-                if (string.Equals(fxpBackendSection, strippedSection, StringComparison.OrdinalIgnoreCase))
+                if (ignoreRules || string.Equals(fxpBackendSection, strippedSection, StringComparison.OrdinalIgnoreCase))
                 {
                     if (EngineSettings.DebugEnabled)
                     {
@@ -1457,7 +1549,10 @@ public static class RaceHelper
             var suffix = siteConfig["site_settings"]?["section_suffix"]?.ToString();
 
             // 1) Mapping: which FXP backend section this release routes to.
-            var mapped = GetMappedFxpBackendSection(ircSection, releaseName, siteConfig, prefix, suffix);
+            var isAffilSource = GroupIsAffil(ExtractGroupFromRelease(releaseName),
+                siteConfig["affils"]?.ToObject<List<string>>());
+            var mapped = GetMappedFxpBackendSection(ircSection, releaseName, siteConfig, prefix, suffix,
+                ignoreRules: isAffilSource);
             if (string.IsNullOrEmpty(mapped) || mapped.StartsWith("[ERROR]"))
             {
                 Step("Mapping", false, $"section '{ircSection}' has no FXP backend mapping for this release");
@@ -1758,12 +1853,12 @@ public static class RaceHelper
             }
 
             // Language detection uses the editable Release Classifier language mapping.
-            if (ReleaseClassifier.TryDetectLanguage(releaseName, out var detectedLanguage, out var detectedLangCode))
+            if (ReleaseClassifier.TryDetectLanguage(releaseName, out var detectedLanguage, out var detectedLangCode, out var strictLanguageDetection))
             {
                 parsed["language"] = detectedLanguage.ToUpperInvariant();
                 parsed["lang"] = detectedLangCode.ToUpperInvariant();
             }
-            else
+            else if (!strictLanguageDetection)
             {
                 var languageMatch = Rx.Language.Match(releaseName);
                 if (languageMatch.Success)
@@ -1868,11 +1963,11 @@ public static class RaceHelper
 
                 // Use cached lookup
                 if (FxpBackendToIrcSectionCache.TryGetValue(siteName, out var cache) &&
-                    cache.TryGetValue(fxpBackendSection, out string ircSection))
+                    cache.TryGetValue(fxpBackendSection, out var ircSections))
                 {
                     // Check if enabled
                     var raceSectionsEnabled = siteConfig["race_sections_enabled"]?.ToObject<List<string>>() ?? new List<string>();
-                    if (raceSectionsEnabled.Contains(ircSection, StringComparer.OrdinalIgnoreCase))
+                    if (ircSections.Any(s => raceSectionsEnabled.Contains(s, StringComparer.OrdinalIgnoreCase)))
                     {
                         allowedSites.Add(siteName);
                     }

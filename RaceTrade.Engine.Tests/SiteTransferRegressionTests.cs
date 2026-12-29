@@ -17,6 +17,7 @@ internal static class SiteTransferRegressionTests
             SecureConfig.Configure(new SecretProtector(RandomNumberGenerator.GetBytes(32)));
             var store = new SiteStore();
             var transfer = new SiteTransferService(store);
+            VerifySiteRulesCacheFollowsBackendChanges(store);
             var site = SiteStore.NewSite("SOURCE");
             site.Server.Host = "irc.example.test";
             site.Server.Username = "test-user";
@@ -97,6 +98,32 @@ internal static class SiteTransferRegressionTests
             Environment.CurrentDirectory = previous;
             Directory.Delete(directory, true);
         }
+    }
+
+    private static void VerifySiteRulesCacheFollowsBackendChanges(SiteStore store)
+    {
+        var site = SiteStore.NewSite("RULE-CACHE-TEST");
+        site.SiteSettings.FxpBackendId = "1";
+        var oldKey = store.Save(site, refreshEngine: false);
+        SiteRulesCache.Save(oldKey, "rules cached from backend 1");
+
+        var changed = store.Load(oldKey);
+        changed.SiteSettings.FxpBackendId = "2";
+        var newKey = store.Save(changed, oldKey, refreshEngine: false);
+        Check(newKey == "2__RULE-CACHE-TEST" &&
+              SiteRulesCache.Load(newKey).Text == "rules cached from backend 1" &&
+              SiteRulesCache.Load(oldKey).Text == "rules cached from backend 1",
+            "Changing a site's FXP backend must copy its cached rules to the new config key without deleting the old cache.");
+
+        changed = store.Load(newKey);
+        changed.SiteSettings.FxpBackendId = "3";
+        var pendingKey = store.GetConfigKeyForSave(changed.SiteSettings.Sitename, changed.SiteSettings.FxpBackendId, newKey);
+        SiteRulesCache.Save(pendingKey, "fresh rules fetched from backend 3");
+        var finalKey = store.Save(changed, newKey, refreshEngine: false);
+        Check(finalKey == pendingKey && SiteRulesCache.Load(finalKey).Text == "fresh rules fetched from backend 3",
+            "Rules fetched while editing a backend change must be cached under the pending destination key.");
+
+        store.Delete(finalKey);
     }
 
     private static void Check(bool condition, string message)

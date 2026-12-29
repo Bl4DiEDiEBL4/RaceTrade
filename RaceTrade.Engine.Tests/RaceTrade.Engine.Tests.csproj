@@ -11,6 +11,7 @@
   <ItemGroup>
     <ProjectReference Include="..\RaceTrade.Engine\RaceTrade.Engine.csproj" />
     <Compile Include="..\RaceTrade.Web\Services\SiteStore.cs" Link="WebServices\SiteStore.cs" />
+    <Compile Include="..\RaceTrade.Web\Services\SiteRulesCache.cs" Link="WebServices\SiteRulesCache.cs" />
     <Compile Include="..\RaceTrade.Web\Services\SiteTransferService.cs" Link="WebServices\SiteTransferService.cs" />
   </ItemGroup>
 

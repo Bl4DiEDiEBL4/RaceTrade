@@ -138,37 +138,29 @@ public class FxpBackendRacer
 
 
 
-    public static async Task<FxpBackendJobStats> GetTransferJobStats(string releaseName)
+    public static async Task<FxpBackendJobStats> GetTransferJobStats(string releaseName,
+        string backendHost = null, string backendPort = null, string backendPassword = null, int? jobId = null)
     {
         try
         {
-            var config = FXP_BACKEND_CONFIGS.Values.FirstOrDefault();
-            if (config == null)
+            if (string.IsNullOrWhiteSpace(backendHost) || string.IsNullOrWhiteSpace(backendPort) || backendPassword == null)
             {
-                LogManager.Error("No FXP backend configuration available");
-                return null;
+                var config = FXP_BACKEND_CONFIGS.Values.FirstOrDefault();
+                if (config == null) return null;
+                backendHost = (string)config.Host;
+                backendPort = (string)config.Port;
+                backendPassword = (string)config.Password;
             }
-
-            string endpoint;
-            if (config.Host.Contains("://"))
-            {
-                endpoint = config.Host.EndsWith($":{config.Port}")
-                    ? config.Host
-                    : $"{config.Host}:{config.Port}";
-            }
-            else
-            {
-                endpoint = $"https://{config.Host}:{config.Port}";
-            }
+            var endpoint = BuildFxpBackendEndpoint(backendHost, backendPort);
 
             // Reused keep-alive client (see GetFxpBackendStatsClient): creating a
             // new HttpClient per poll paid TCP+TLS setup on every stats call.
-            var client = GetFxpBackendStatsClient(endpoint, (string)config.Password);
+            var client = GetFxpBackendStatsClient(endpoint, backendPassword);
 
-            var encodedName = Uri.EscapeDataString(releaseName);
+            var encodedName = Uri.EscapeDataString(jobId?.ToString() ?? releaseName);
 
             //  /transferjobs instead of /spreadjobs
-            var response = await client.GetAsync($"{endpoint}/transferjobs/{encodedName}");
+            using var response = await client.GetAsync($"{endpoint}/transferjobs/{encodedName}" + (jobId.HasValue ? "?id=true" : ""));
 
             if (EngineSettings.DebugEnabled)
             {
@@ -1543,6 +1535,8 @@ public class FxpBackendRacer
             // section) must go in their own job. For the common case where every site
             // uses the announce-side section this is exactly one job, as before.
             var jobGroups = GroupAllowedSitesByFxpBackendAndSection(allowedSites, section, filterResult.SiteSections);
+            var backendGroups = GroupAllowedSitesByFxpBackend(allowedSites);
+            var handledMixedBackends = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var jobGroup in jobGroups)
             {
@@ -1563,6 +1557,20 @@ public class FxpBackendRacer
                 string host = config.Host;
                 string port = config.Port;
                 string password = config.Password;
+                var backendSites = backendGroups[jobGroup.BackendKey];
+                string SiteSection(string site) => filterResult.SiteSections.TryGetValue(site, out var own) ? own : section;
+                if (backendSites.Select(SiteSection).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+                {
+                    if (!handledMixedBackends.Add(jobGroup.BackendKey)) continue;
+                    var queuedSites = await SendMixedSectionTransfers(backendSites, SiteSection, sitesDlOnly,
+                        announceSite, release, ircChannel, host, port, password, serverName);
+                    if (queuedSites.Count > 0)
+                    {
+                        anyTransferSucceeded = true;
+                        sentSites.AddRange(queuedSites.Where(s => !sentSites.Contains(s, StringComparer.OrdinalIgnoreCase)));
+                    }
+                    continue;
+                }
                 var targetSiteKeys = jobGroup.Sites;
                 var targetSites = targetSiteKeys
                     .Select(RemoteSiteNameForKey)
@@ -1713,6 +1721,132 @@ public class FxpBackendRacer
         {
             LogManager.Exception(ex, $"Exception in HandleTransferJob for '{release}'");
         }
+    }
+
+    private static async Task<List<string>> SendMixedSectionTransfers(List<string> sites, Func<string, string> sectionFor,
+        List<string> dlOnly, string announceSite, string release, string channel,
+        string host, string port, string password, string serverName)
+    {
+        var sent = new List<string>();
+        if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(port) || password == null) return sent;
+
+        // A real site announce or an affiliated PRE identifies a source. A Prespam
+        // Bot alone does not, so otherwise verify presence before choosing a source.
+        var source = sites.FirstOrDefault(s => string.Equals(s, announceSite, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(RemoteSiteNameForKey(s), announceSite, StringComparison.OrdinalIgnoreCase));
+        var group = RaceHelper.ExtractGroupFromRelease(release);
+        source ??= sites.FirstOrDefault(s => SiteConfigManager.TryGetSiteConfig(s, out var cfg) &&
+            RaceHelper.GroupIsAffil(group, cfg.Affils));
+        if (source == null)
+        {
+            foreach (var candidate in sites)
+                if (await HasReleaseDirectory(host, port, password, RemoteSiteNameForKey(candidate), sectionFor(candidate), release))
+                {
+                    source = candidate;
+                    break;
+                }
+        }
+        if (source == null)
+        {
+            LogManager.LogFxpBackend(FxpBackendEventType.Error,
+                "Cross-section FXP skipped: no source site containing this release could be confirmed.",
+                releaseName: release, targetSite: serverName);
+            return sent;
+        }
+
+        foreach (var target in sites.Where(s => !string.Equals(s, source, StringComparison.OrdinalIgnoreCase) &&
+            !dlOnly.Contains(s, StringComparer.OrdinalIgnoreCase)))
+        {
+            var payload = new Dictionary<string, object>
+            {
+                ["src_site"] = RemoteSiteNameForKey(source), ["src_section"] = sectionFor(source),
+                ["dst_site"] = RemoteSiteNameForKey(target), ["dst_section"] = sectionFor(target), ["name"] = release
+            };
+            LogManager.LogFxpBackend(FxpBackendEventType.SpreadJobSent,
+                $"Sending FXP: {payload["src_site"]}:{payload["src_section"]} -> {payload["dst_site"]}:{payload["dst_section"]}",
+                releaseName: release, targetSite: target);
+            var result = await PostTransferJob(payload, host, port, password, serverName, release);
+            if (!result.Success) continue;
+            if (!sent.Contains(source, StringComparer.OrdinalIgnoreCase)) sent.Add(source);
+            sent.Add(target);
+            LogManager.LogFxpBackend(FxpBackendEventType.SpreadJobStarted, "Cross-section FXP queued",
+                spreadJobId: result.JobId, releaseName: release, targetSite: target);
+            if (result.JobId.HasValue)
+                _ = MonitorDirectedTransfer(release, announceSite, sectionFor(target), target, channel,
+                    host, port, password, result.JobId.Value);
+            else
+                LogManager.LogFxpBackend(FxpBackendEventType.Info,
+                    "FXP accepted without a job ID; completion cannot be tracked safely.", releaseName: release, targetSite: target);
+        }
+        return sent;
+    }
+
+    private static async Task<bool> HasReleaseDirectory(string host, string port, string password,
+        string site, string section, string release)
+    {
+        try
+        {
+            var endpoint = BuildFxpBackendEndpoint(host, port);
+            var client = GetFxpBackendStatsClient(endpoint, password);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            using var sectionResponse = await client.GetAsync(
+                $"{endpoint}/sites/{Uri.EscapeDataString(site)}/sections/{Uri.EscapeDataString(section)}", timeout.Token);
+            if (!sectionResponse.IsSuccessStatusCode) return false;
+            var sectionInfo = JObject.Parse(await sectionResponse.Content.ReadAsStringAsync());
+            var parent = sectionInfo.Value<string>("path");
+            if (string.IsNullOrWhiteSpace(parent)) return false;
+            var path = parent.TrimEnd('/') + "/" + release;
+            using var listing = await client.GetAsync(
+                $"{endpoint}/path?site={Uri.EscapeDataString(site)}&path={Uri.EscapeDataString(path)}&timeout=2", timeout.Token);
+            if (!listing.IsSuccessStatusCode) return false;
+            var data = JToken.Parse(await listing.Content.ReadAsStringAsync());
+            return data is JArray || data is JObject obj && obj["error"] == null &&
+                new[] { "entries", "files", "items", "listing" }.Any(k => obj[k] is JArray);
+        }
+        catch (Exception ex)
+        {
+            LogManager.Debug($"Could not confirm cross-section source '{site}': {ex.Message}");
+            return false;
+        }
+    }
+
+    private static async Task MonitorDirectedTransfer(string release, string announceSite, string section, string target,
+        string channel, string host, string port, string password, int jobId)
+    {
+        var key = "transfer:" + CreateJobMonitorKey(release, section, host, port) + ":" + jobId;
+        if (!ActiveJobMonitors.TryAdd(key, true)) return;
+        try
+        {
+            var misses = 0;
+            for (var poll = 0; poll < 3600; poll++)
+            {
+                var stats = await GetTransferJobStats(release, host, port, password, jobId);
+                if (stats == null)
+                {
+                    if (++misses >= 4) break;
+                }
+                else
+                {
+                    misses = 0;
+                    var status = (stats.Status ?? "").ToUpperInvariant();
+                    if (status is "DONE" or "FAILED" or "TIMEOUT" or "ABORTED")
+                    {
+                        var done = status == "DONE";
+                        LogManager.LogFxpBackend(done ? FxpBackendEventType.SpreadJobCompleted : FxpBackendEventType.SpreadJobFailed,
+                            $"Cross-section FXP {status}", releaseName: release, targetSite: target);
+                        LogManager.LogRace(done ? RaceStatus.Completed : RaceStatus.Failed, release, announceSite,
+                            targetSite: target, quality: section, ircChannel: channel,
+                            filterReason: done ? null : $"FXP transfer {status}", details: BuildRaceJobDetails(stats));
+                        return;
+                    }
+                }
+                await Task.Delay(EffectivePollDelayMs());
+            }
+            LogManager.LogFxpBackend(FxpBackendEventType.Error, "FXP status unavailable; completion not confirmed.",
+                releaseName: release, targetSite: target);
+        }
+        catch (Exception ex) { LogManager.Error($"Cross-section FXP monitoring failed: {ex.Message}"); }
+        finally { ActiveJobMonitors.TryRemove(key, out _); }
     }
 
     private sealed class SpreadJobGroup
@@ -1920,7 +2054,14 @@ public class FxpBackendRacer
                 LogManager.Debug($"Transferjob response for {releaseName}:\n{responseText}");
             }
 
-            return TransferResult.Successful(endpoint, responseText, null);
+            int? jobId = null;
+            try
+            {
+                var responseJson = JObject.Parse(responseText);
+                if (int.TryParse(responseJson["id"]?.ToString(), out var id)) jobId = id;
+            }
+            catch (JsonException) { }
+            return TransferResult.Successful(endpoint, responseText, jobId);
         }
         catch (TaskCanceledException)
         {

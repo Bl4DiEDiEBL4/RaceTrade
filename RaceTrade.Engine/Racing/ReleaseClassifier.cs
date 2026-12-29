@@ -264,8 +264,12 @@ public static class ReleaseClassifier
         string.IsNullOrWhiteSpace(rule.Name) ? $"'{rule.Match}'" : $"'{rule.Name}'";
 
     public static bool TryDetectLanguage(string releaseName, out string language, out string code)
+        => TryDetectLanguage(releaseName, out language, out code, out _);
+
+    public static bool TryDetectLanguage(string releaseName, out string language, out string code, out bool strictMode)
     {
         var config = CachedConfig();
+        strictMode = config.StrictLanguageDetection;
         language = DetectLanguage(releaseName ?? "", config.LanguageMappings, config.StrictLanguageDetection, out code);
         return !string.IsNullOrWhiteSpace(language) && !string.IsNullOrWhiteSpace(code);
     }
@@ -304,6 +308,13 @@ public static class ReleaseClassifier
         {
             attributes["language"] = detectedLanguage;
             attributes["lang"] = detectedCode;
+        }
+        else if (strictLanguage)
+        {
+            // RaceHelper's general parser also exposes legacy language matches.
+            // Strict classifier mode must not retain an alias found in the title.
+            attributes.Remove("language");
+            attributes.Remove("lang");
         }
         else if (attributes.TryGetValue("language", out var language) && !string.IsNullOrWhiteSpace(language))
         {

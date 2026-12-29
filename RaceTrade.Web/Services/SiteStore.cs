@@ -93,10 +93,16 @@ public sealed class SiteStore
 
         EncryptChannelKeys(siteSettings);
 
-        var configKey = ResolveSaveKey(name, siteSettings.FxpBackendId, originalName);
+        var configKey = GetConfigKeyForSave(name, siteSettings.FxpBackendId, originalName);
         siteSettings.ConfigKey = configKey;
 
         AtomicFile.WriteAllText(PathFor(configKey), JsonConvert.SerializeObject(cfg, Formatting.Indented));
+
+        if (!string.IsNullOrWhiteSpace(originalName) &&
+            !string.Equals(originalName, configKey, StringComparison.OrdinalIgnoreCase))
+        {
+            SiteRulesCache.CopyIfMissing(originalName, configKey);
+        }
 
         // Renamed: drop the file under the old name so it does not linger as a duplicate.
         if (!string.IsNullOrWhiteSpace(originalName) &&
@@ -415,6 +421,13 @@ public sealed class SiteStore
             return original;
 
         return ResolveAvailableKey(preferred, original);
+    }
+
+    public string GetConfigKeyForSave(string siteName, string? backendId, string? originalName = null)
+    {
+        if (string.IsNullOrWhiteSpace(siteName))
+            throw new InvalidOperationException("Site name is required.");
+        return ResolveSaveKey(siteName.Trim(), backendId, originalName);
     }
 
     private static string ResolveNewKey(string siteName, string? backendId)

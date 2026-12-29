@@ -40,6 +40,14 @@ namespace RaceTrade
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
+        /// For allowed sites: which IRC section was used, how many rules were checked
+        /// and what the rule engine saw (year, resolution, ...). Lets Test release answer
+        /// "why did this pass?" without debug logging. Never null.
+        /// </summary>
+        public Dictionary<string, string> SiteNotes { get; set; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
         /// Status of the filter operation.
         /// </summary>
         public FilterStatus Status { get; set; }

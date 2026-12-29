@@ -2932,7 +2932,10 @@
     private void CacheFetchedRules(string text)
     {
         _cachedRulesText = text;
-        var cacheKey = !string.IsNullOrWhiteSpace(_originalName) ? _originalName : S.Sitename?.Trim();
+        var cacheKey = Store.GetConfigKeyForSave(
+            S.Sitename?.Trim() ?? "",
+            S.FxpBackendId,
+            _isNew ? null : _originalName);
         _cachedRulesFetchedUtc = SiteRulesCache.Save(cacheKey, text) ?? DateTime.UtcNow;
     }
 

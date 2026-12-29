@@ -156,6 +156,7 @@
         var allowed = result.AllowedSites ?? new List<string>();
         var dlOnly = result.DlOnlySites ?? new List<string>();
         var sections = result.SiteSections ?? new Dictionary<string, string>();
+        var notes = result.SiteNotes ?? new Dictionary<string, string>();
 
         foreach (var site in allowed.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
         {
@@ -174,7 +175,10 @@
                 isDl ? "dl" : "race-completed",
                 section,
                 isDl ? "Affil" : "Passed all filters",
-                isDl ? "Release group is in this site's affils: downloads only, no upload" : "Mapping, section, skiplist, filters, rules and blacklist all passed" + sectionNote));
+                isDl ? "Release group is in this site's affils: downloads only, no upload"
+                     : notes.TryGetValue(site, out var note) && !string.IsNullOrWhiteSpace(note)
+                         ? note + sectionNote
+                         : "Mapping, section, skiplist, filters, rules and blacklist all passed" + sectionNote));
         }
 
         // Per-site rejections. Announce-stage ones (no site) are already in the log above.
@@ -272,9 +276,20 @@
             var json = JObject.Parse(Newtonsoft.Json.JsonConvert.SerializeObject(cfg));
 
             Add($"Site: {_site}   Section: {_section}   Release: {_release}");
-            var isGlobalPreBotMode = IsConfiguredGlobalPreBotMode(cfg.SiteSettings?.PreOrSite);
+            var isWildcardSource = _site == "*";
+            var isGlobalPreBotMode = isWildcardSource || IsConfiguredGlobalPreBotMode(cfg.SiteSettings?.PreOrSite);
             var effectiveSection = _section;
-            var classifier = ReleaseClassifier.Classify(_release, _section, cfg.SiteSettings?.SectionDetectionMode);
+            // A wildcard has no single announcing site, so using the arbitrary
+            // representative site's classifier mode can rewrite the user's selected
+            // section (e.g. TV-DVDRIP -> TV) and apply unrelated target filters.
+            // Use the selected IRC section as-is; choose a specific source to test its
+            // site-specific classifier behavior.
+            var detectionMode = isWildcardSource
+                ? SectionDetectionModes.UseParsed
+                : cfg.SiteSettings?.SectionDetectionMode;
+            var classifier = ReleaseClassifier.Classify(_release, _section, detectionMode);
+            if (isWildcardSource)
+                Add("Wildcard test: using the selected IRC section; backend mappings are resolved per target site.", "info");
             if (!string.Equals(classifier.FinalSection, _section, StringComparison.OrdinalIgnoreCase))
             {
                 effectiveSection = classifier.FinalSection;
@@ -288,10 +303,12 @@
             }
 
             // 1. section -> FXP backend mapping
-            var fxpBackendSection = RaceHelper.GetMappedFxpBackendSection(
-                effectiveSection, _release, json,
-                cfg.SiteSettings?.SectionPrefix,
-                cfg.SiteSettings?.SectionSuffix);
+            var fxpBackendSection = isWildcardSource
+                ? effectiveSection
+                : RaceHelper.GetMappedFxpBackendSection(
+                    effectiveSection, _release, json,
+                    cfg.SiteSettings?.SectionPrefix,
+                    cfg.SiteSettings?.SectionSuffix);
 
             if (string.IsNullOrEmpty(fxpBackendSection) || fxpBackendSection.StartsWith("[ERROR]"))
             {
@@ -299,22 +316,30 @@
                 return;
             }
 
-            Add($"Final FXP backend section: {fxpBackendSection}", "success");
+            Add(isWildcardSource
+                ? "Each target site's FXP backend section will be resolved from its own mapping."
+                : $"Final FXP backend section: {fxpBackendSection}", "success");
 
             // 2. which sites would race it
             var raceSections = BuildRaceSectionDictionary(cfg.RaceSectionsEnabled);
+            var sourceBlacklist = isWildcardSource
+                ? new List<string>()
+                : cfg.GlobalBlacklist ?? new List<string>();
+            var sourceSectionPrefix = isWildcardSource ? null : cfg.SiteSettings?.SectionPrefix;
+            var sourceSectionSuffix = isWildcardSource ? null : cfg.SiteSettings?.SectionSuffix;
 
             var result = await RaceHelper.FilterAllowedSites(
                 raceSections,
                 new Dictionary<string, string>(),
-                cfg.GlobalBlacklist ?? new List<string>(),
+                sourceBlacklist,
                 fxpBackendSection,
                 _release,
                 _release,
-                cfg.SiteSettings?.SectionPrefix,
-                cfg.SiteSettings?.SectionSuffix,
+                sourceSectionPrefix,
+                sourceSectionSuffix,
                 _site,
-                isGlobalPreBotMode ? effectiveSection : null);
+                isGlobalPreBotMode ? effectiveSection : null,
+                sourceIrcSection: effectiveSection);
 
             switch (result.Status)
             {

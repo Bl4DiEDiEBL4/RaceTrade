@@ -51,6 +51,24 @@ public static class SiteRulesCache
         }
     }
 
+    public static void CopyIfMissing(string? sourceKey, string? targetKey)
+    {
+        var source = PathFor(sourceKey);
+        var target = PathFor(targetKey);
+        if (source is null || target is null || File.Exists(target) || !File.Exists(source))
+            return;
+
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            File.Copy(source, target, overwrite: false);
+        }
+        catch
+        {
+            // The cache is optional; a failed copy must not prevent saving the site.
+        }
+    }
+
     private static string? PathFor(string? configKey)
     {
         var key = (configKey ?? "").Trim();
