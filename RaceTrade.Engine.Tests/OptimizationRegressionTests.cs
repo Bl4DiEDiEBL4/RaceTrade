@@ -15,12 +15,35 @@ internal static class OptimizationRegressionTests
     {
         RuleCachePreservesIsolationAndEdits();
         YearDetectionUsesStandaloneTokens();
+        ImdbMatchesRequireTheRequestedTitle();
         StrictLanguageDetectionIgnoresTitleAliases();
         JobMonitorsAreScopedToBackendReleaseAndSection();
         await MetadataIsSharedWithoutSharingSiteDecisions();
         await MetadataPreservesFallbackAndCacheDurations();
         await LookupFallbackNotesMatchDecisions();
         await ExistingDatabaseGetsDuplicateIndex();
+    }
+
+    private static void ImdbMatchesRequireTheRequestedTitle()
+    {
+        var imdb = JArray.Parse(@"[
+            {'id':'tt10545296','primaryTitle':'The Hunger Games: The Ballad of Songbirds & Snakes','startYear':2023,'type':'movie'},
+            {'id':'tt22695402','primaryTitle':'Hunger','startYear':2023,'type':'movie'}
+        ]");
+        Check(IMDBHelper.PickBestMovieMatch(imdb, "Hunger", 2023)?["id"]?.ToString() == "tt22695402",
+            "IMDb must prefer the exact title over an unrelated movie from the same year.");
+        imdb.RemoveAt(1);
+        Check(IMDBHelper.PickBestMovieMatch(imdb, "Hunger", 2023) == null,
+            "IMDb must not cache an unrelated same-year result.");
+
+        var tmdb = JArray.Parse(@"[
+            {'id':1,'title':'The Hunger Games','release_date':'2023-01-01'},
+            {'id':2,'title':'Hunger','release_date':'2023-01-01'}
+        ]");
+        Check(IMDBHelper.PickBestTmdbMatch(tmdb, "Hunger", 2023)?["id"]?.ToString() == "2",
+            "TMDb must also match the title, not just the year.");
+        Check(IMDBHelper.PickBestTmdbMatch(tmdb, "Hunger", 2022) == null,
+            "A different release year must not be accepted.");
     }
 
     private static void YearDetectionUsesStandaloneTokens()

@@ -221,7 +221,7 @@ namespace RaceTrader
 
             // Try cache first
             var cached = cacheDays > 0 ? IMDBCache.GetCachedMovieByTitle(title, year, cacheDays) : null;
-            if (cached != null)
+            if (cached != null && IsMatchingTitle(cached.Title, cached.Year, title, year))
             {
                 searchResult.Movie = cached;
                 searchResult.Source = "IMDb cache";
@@ -256,6 +256,11 @@ namespace RaceTrader
                     if (results != null && results.Any())
                     {
                         var bestMatch = PickBestMovieMatch(results, title, year);
+                        if (bestMatch == null)
+                        {
+                            searchResult.AddMessage($"{provider.Name} returned no matching title for '{query}'");
+                            continue;
+                        }
 
                         // Search hits are SPARSE (no languages/countries/directors) -
                         // caching them as full records made only_english/only_us_country
@@ -397,34 +402,28 @@ namespace RaceTrader
                     obj["name"] != null);
         }
 
-        private static JToken PickBestMovieMatch(JArray results, string requestedTitle, int? requestedYear)
+        public static JToken PickBestMovieMatch(JArray results, string requestedTitle, int? requestedYear)
         {
-            var objects = results.OfType<JObject>().ToList();
-            if (!objects.Any())
-                return results[0];
-
             var normalizedRequested = NormalizeTitle(requestedTitle);
+            if (string.IsNullOrEmpty(normalizedRequested))
+                return null;
 
-            if (requestedYear.HasValue)
-            {
-                var exactYearMovie = objects.FirstOrDefault(r =>
-                    IsMovieType(r) && GetStartYear(r) == requestedYear.Value);
-                if (exactYearMovie != null)
-                    return exactYearMovie;
+            return results.OfType<JObject>()
+                .Where(IsMovieType)
+                .Where(r => new[] { r["primaryTitle"]?.ToString(), r["originalTitle"]?.ToString(),
+                    r["title"]?.ToString(), GetTitle(r) }
+                    .Any(t => NormalizeTitle(t) == normalizedRequested))
+                .Where(r => !requestedYear.HasValue || !GetStartYear(r).HasValue ||
+                    GetStartYear(r) == requestedYear)
+                .OrderByDescending(r => requestedYear.HasValue && GetStartYear(r) == requestedYear)
+                .FirstOrDefault();
+        }
 
-                var exactYear = objects.FirstOrDefault(r => GetStartYear(r) == requestedYear.Value);
-                if (exactYear != null)
-                    return exactYear;
-            }
-
-            var exactTitleMovie = objects.FirstOrDefault(r =>
-                IsMovieType(r) &&
-                string.Equals(NormalizeTitle(GetTitle(r)), normalizedRequested, StringComparison.OrdinalIgnoreCase));
-            if (exactTitleMovie != null)
-                return exactTitleMovie;
-
-            var firstMovie = objects.FirstOrDefault(IsMovieType);
-            return firstMovie ?? objects[0];
+        private static bool IsMatchingTitle(string actualTitle, string actualYear, string title, int? year)
+        {
+            return !string.IsNullOrWhiteSpace(actualTitle) &&
+                NormalizeTitle(actualTitle) == NormalizeTitle(title) &&
+                (!year.HasValue || (int.TryParse(actualYear, out var parsed) && parsed == year.Value));
         }
 
         private static bool IsMovieType(JObject item)
@@ -681,27 +680,19 @@ namespace RaceTrader
             return value.Length <= 180 ? value : value.Substring(0, 180) + "...";
         }
 
-        private static JToken PickBestTmdbMatch(JArray results, string requestedTitle, int? requestedYear)
+        public static JToken PickBestTmdbMatch(JArray results, string requestedTitle, int? requestedYear)
         {
-            var objects = results.OfType<JObject>().ToList();
-            if (!objects.Any())
-                return results[0];
-
             var normalizedRequested = NormalizeTitle(requestedTitle);
+            if (string.IsNullOrEmpty(normalizedRequested))
+                return null;
 
-            if (requestedYear.HasValue)
-            {
-                var yearMatch = objects.FirstOrDefault(r => GetTmdbYear(r) == requestedYear.Value);
-                if (yearMatch != null)
-                    return yearMatch;
-            }
-
-            var exactTitle = objects.FirstOrDefault(r =>
-                string.Equals(NormalizeTitle(GetTmdbTitle(r)), normalizedRequested, StringComparison.OrdinalIgnoreCase));
-            if (exactTitle != null)
-                return exactTitle;
-
-            return objects[0];
+            return results.OfType<JObject>()
+                .Where(r => new[] { r["title"]?.ToString(), r["original_title"]?.ToString(),
+                    r["name"]?.ToString() }.Any(t => NormalizeTitle(t) == normalizedRequested))
+                .Where(r => !requestedYear.HasValue || !GetTmdbYear(r).HasValue ||
+                    GetTmdbYear(r) == requestedYear)
+                .OrderByDescending(r => requestedYear.HasValue && GetTmdbYear(r) == requestedYear)
+                .FirstOrDefault();
         }
 
         private static int? GetTmdbYear(JObject item)
